@@ -7,6 +7,475 @@ on:
 permissions: {}
 
 jobs:
+  # --------------------------------------------- change-intel (added by change-intel init)
+  decide:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      review: ${{ steps.decide.outputs.review }}
+      risk: ${{ steps.decide.outputs.risk }}
+      handover: ${{ steps.fingerprint.outputs.files }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Base and catalogue (trusted)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci"
+          # where the PR branched off from the base branch as it is now (the event's base.sha does not move)
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          # the catalogue comes from the base branch, so a pull request cannot edit its own policy
+          git show "origin/$BASE_REF:.change-intel/catalogue.toml" > "$RUNNER_TEMP/ci/catalogue.toml"
+      - name: Pull the engine
+        run: docker pull -q "$CHANGE_INTEL_IMAGE"
+      - name: Assess the change
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.CHANGE_INTEL_MODEL_KEY }}
+          # The client's own model server (optional), so the code never leaves their network: variable
+          # CHANGE_INTEL_MODEL, e.g. "ollama:qwen3:8b" (Ollama) or "openrouter:<model>" (any OpenAI-compatible server:
+          # vLLM, LM Studio, a gateway), and CHANGE_INTEL_MODEL_URL, its address as the runner's container sees it
+          # (a self-hosted runner, or http://host.docker.internal:11434 for one on the runner itself; a secret when it
+          # holds a user name or token). Unset: the measured pair on OpenRouter when the key is set, else rules only.
+          # Another model is not measured: our accuracy numbers are for the pair. The rules' floor and the guard
+          # stay the same whatever the model.
+          CHANGE_INTEL_MODEL: ${{ vars.CHANGE_INTEL_MODEL }}
+          CHANGE_INTEL_MODEL_URL: ${{ secrets.CHANGE_INTEL_MODEL_URL || vars.CHANGE_INTEL_MODEL_URL }}
+        run: |
+          set -euo pipefail
+          model=none
+          if [ -n "$OPENROUTER_API_KEY" ]; then model="openrouter:google/gemma-4-31b-it+openrouter:qwen/qwen3.8-27b"; fi
+          if [ -n "$CHANGE_INTEL_MODEL" ]; then
+            [[ "$CHANGE_INTEL_MODEL" =~ ^[A-Za-z0-9:._/+-]+$ ]] || { echo "::error::CHANGE_INTEL_MODEL is not a model name"; exit 1; }
+            model="$CHANGE_INTEL_MODEL"
+          fi
+          config=()
+          if [ -n "$CHANGE_INTEL_MODEL_URL" ]; then
+            [[ "$CHANGE_INTEL_MODEL_URL" =~ ^https?://[^[:space:]\"\\]+$ ]] || { echo "::error::CHANGE_INTEL_MODEL_URL must be an http(s) address"; exit 1; }
+            section="${model%%:*}"
+            IFS=+ read -ra parts <<< "$model"
+            for p in "${parts[@]}"; do
+              case "$section" in ollama|openrouter) ;; *) section=bad ;; esac
+              [[ "$p" == "$section:"* ]] || { echo "::error::with CHANGE_INTEL_MODEL_URL, CHANGE_INTEL_MODEL must be ollama:<name> or openrouter:<name> (pairs: the same kind twice)"; exit 1; }
+            done
+            # outside $RUNNER_TEMP/ci, which is uploaded: the address may hold a token
+            printf '[%s]\nurl = "%s"\n' "$section" "$CHANGE_INTEL_MODEL_URL" > "$RUNNER_TEMP/model.toml"
+            config=(--config "$RUNNER_TEMP/model.toml")
+          fi
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e OPENROUTER_API_KEY \
+            --add-host=host.docker.internal:host-gateway \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$GITHUB_WORKSPACE" \
+            "$CHANGE_INTEL_IMAGE" assess --repo . --base "$BASE" --head HEAD --model "$model" "${config[@]}" \
+            --out "$RUNNER_TEMP/ci/assessment.json" --summary "$RUNNER_TEMP/ci/summary.md"
+      - name: Decide
+        id: decide
+        run: |
+          set -euo pipefail
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --entrypoint python "$CHANGE_INTEL_IMAGE" /opt/change-intel/ci/decide.py \
+            --catalogue "$RUNNER_TEMP/ci/catalogue.toml" --assessment "$RUNNER_TEMP/ci/assessment.json" \
+            --out "$RUNNER_TEMP/ci/decision.json" --summary "$RUNNER_TEMP/ci/decision.md" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/ci/decision.md" "$RUNNER_TEMP/ci/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Changed lines (for findings = "new")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The jobs below scan the merge commit (github.sha); its first parent is the base branch it merges into, so
+          # this diff has the scanned tree's line numbers. Without it the gate counts every finding (fail safe).
+          # The checkout keeps no credentials, so this one fetch gets the job's read-only token (private repositories).
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if git -c "http.extraheader=$auth" fetch -q --no-tags origin "$GITHUB_SHA" \
+             && git rev-parse -q --verify "$GITHUB_SHA^1" > /dev/null; then
+            git -c core.quotePath=false diff -U0 -M --no-color --no-ext-diff "$GITHUB_SHA^1" "$GITHUB_SHA" \
+              > "$RUNNER_TEMP/ci/changes.diff"
+          else
+            echo "::warning::merge commit $GITHUB_SHA not found: the gate will count every finding"
+          fi
+      - name: Fingerprint the hand-over (the gate trusts only these files)
+        id: fingerprint
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci"
+          files=""
+          for f in assessment.json changes.diff; do
+            if [ -f "$f" ]; then files="$files $f=$(sha256sum "$f" | cut -d' ' -f1)"; fi
+          done
+          echo "files=${files# }" >> "$GITHUB_OUTPUT"
+      - name: Hand the assessment to the gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-decision
+          path: ${{ runner.temp }}/ci
+          if-no-files-found: error
+
+  # change-intel's own checks (optional: delete a job, its `needs` entries and its `--check` line in the gate to leave
+  # it out). Rules only, inside the engine image; neither runs the PR's code. Their review rules are the old
+  # pipeline's (ci/run_merge.py, ci/run_deps.py): a review they ask for goes to human-review, and the gate reads their
+  # fingerprinted reports. Both run on every pull request (they are not catalogue jobs).
+  change-intel-merge:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel merge-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read # list the other open pull requests into the same branch
+    outputs:
+      review: ${{ steps.merge.outputs.review_required }}
+      result-sha256: ${{ steps.fingerprint.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the other open pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MAX_PRS: "10" # 0: check against the base branch only
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/others.txt"
+          [[ "$MAX_PRS" =~ ^[0-9]+$ && "$MAX_PRS" -gt 0 ]] || exit 0
+          # the token goes to this one git call only (never into .git/config)
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          gh api -X GET "repos/$REPO/pulls" -f state=open -f base="$BASE_REF" -f per_page=50 --jq '.[].number' \
+            | awk -v me="$PR_NUMBER" -v max="$MAX_PRS" '/^[0-9]+$/ && $0 != me && n++ < max' | while read -r n; do
+              if git -c "http.https://github.com/.extraheader=$auth" fetch -q --no-tags origin \
+                  "+refs/pull/$n/head:refs/remotes/pr/$n"; then
+                echo "pr-$n=refs/remotes/pr/$n" >> "$RUNNER_TEMP/others.txt"
+              fi
+            done
+          echo "other open pull requests: $(wc -l < "$RUNNER_TEMP/others.txt")"
+      - name: Merge check
+        id: merge
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r o; do args+=(--other "$o"); done < "$RUNNER_TEMP/others.txt"
+          base_tip=$(git rev-parse "origin/$BASE_REF")
+          docker pull -q "$CHANGE_INTEL_IMAGE"
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$GITHUB_WORKSPACE" \
+            --entrypoint python "$CHANGE_INTEL_IMAGE" /opt/change-intel/ci/run_merge.py --engine-cmd change-intel \
+            --repo . --head "$HEAD_SHA" --base-tip "$base_tip" --out-dir "$RUNNER_TEMP/merge" "${args[@]}" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/merge/section.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fingerprint the report for the gate
+        id: fingerprint
+        if: ${{ !cancelled() }}
+        run: |
+          f="$RUNNER_TEMP/merge/merge.json"
+          if [ -f "$f" ]; then echo "sha256=$(sha256sum "$f" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+      - name: Hand the report to the gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-merge
+          path: ${{ runner.temp }}/merge
+          if-no-files-found: ignore
+
+  change-intel-deps:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      review: ${{ steps.deps.outputs.review_required }}
+      result-sha256: ${{ steps.fingerprint.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Dependency check (known advisories, and whether the code reaches them)
+        id: deps
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Mirrors and offline mode (docs/m3-merge-check-and-depfix.md section 3). Unset = the public services.
+          # A mirror address with a user name or token goes in a secret of the same name; the report hides it.
+          CHANGE_INTEL_OSV_URL: ${{ secrets.CHANGE_INTEL_OSV_URL || vars.CHANGE_INTEL_OSV_URL }}
+          CHANGE_INTEL_PYPI_URL: ${{ secrets.CHANGE_INTEL_PYPI_URL || vars.CHANGE_INTEL_PYPI_URL }}
+          CHANGE_INTEL_NPM_REGISTRY: ${{ secrets.CHANGE_INTEL_NPM_REGISTRY || vars.CHANGE_INTEL_NPM_REGISTRY }}
+          CHANGE_INTEL_GITHUB_URL: ${{ secrets.CHANGE_INTEL_GITHUB_URL || vars.CHANGE_INTEL_GITHUB_URL }}
+          # an offline advisory pack on the runner (self-hosted): `change-intel advisory-pack build`, then `verify`
+          CHANGE_INTEL_ADVISORY_PACK: ${{ vars.CHANGE_INTEL_ADVISORY_PACK }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          pack=()
+          if [ -n "$CHANGE_INTEL_ADVISORY_PACK" ]; then
+            # a pack that is set but missing fails the job (and so the gate): never a silent fall back to the internet
+            case "$CHANGE_INTEL_ADVISORY_PACK" in /*) ;; *) echo "CHANGE_INTEL_ADVISORY_PACK must be an absolute path" >&2; exit 1;; esac
+            [ -f "$CHANGE_INTEL_ADVISORY_PACK/manifest.json" ] || { echo "no advisory pack at $CHANGE_INTEL_ADVISORY_PACK" >&2; exit 1; }
+            pack=(-v "$CHANGE_INTEL_ADVISORY_PACK:$CHANGE_INTEL_ADVISORY_PACK:ro")
+          fi
+          docker pull -q "$CHANGE_INTEL_IMAGE"
+          # reads OSV (or the pack), GitHub and the package registries, or their mirrors (a lookup that fails asks for
+          # review when a manifest changed); -e NAME passes the value from the environment, never on the command line
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e CHANGE_INTEL_OSV_URL -e CHANGE_INTEL_PYPI_URL -e CHANGE_INTEL_NPM_REGISTRY -e CHANGE_INTEL_GITHUB_URL \
+            -e CHANGE_INTEL_ADVISORY_PACK "${pack[@]}" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$GITHUB_WORKSPACE" \
+            --entrypoint python "$CHANGE_INTEL_IMAGE" /opt/change-intel/ci/run_deps.py --engine-cmd change-intel \
+            --repo . --base "$base" --head "$HEAD_SHA" --out-dir "$RUNNER_TEMP/deps" --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/deps/section.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fingerprint the report for the gate
+        id: fingerprint
+        if: ${{ !cancelled() }}
+        run: |
+          f="$RUNNER_TEMP/deps/dependencies.json"
+          if [ -f "$f" ]; then echo "sha256=$(sha256sum "$f" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+      - name: Hand the report to the gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-deps
+          path: ${{ runner.temp }}/deps
+          if-no-files-found: ignore
+
+  # --------------------------------------------- review + gate (added by change-intel init)
+  human-review:
+    name: human-review
+    needs: [decide, change-intel-merge, change-intel-deps]
+    if: >-
+      ${{ !cancelled() && (needs.decide.result != 'success' || needs.decide.outputs.review == 'true'
+      || needs.change-intel-merge.outputs.review == 'true' || needs.change-intel-deps.outputs.review == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # read this run's approval record
+    environment: security-review # give it Required reviewers (Settings -> Environments)
+    steps:
+      # Starting is no proof (an environment without Required reviewers starts by itself): fail unless someone
+      # other than the PR's author approved this run in the environment.
+      - name: Check that a reviewer approved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ENV_NAME: security-review
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          who=$(gh api "repos/$REPO/actions/runs/$RUN_ID/approvals" \
+            --jq '[.[] | select(.state == "approved" and any(.environments[]; .name == env.ENV_NAME))
+                  | .user.login | select(. != env.AUTHOR)] | unique | join(", ")')
+          if [ -z "$who" ]; then
+            echo "::error::Nobody but the PR's author approved this run in the '$ENV_NAME' environment."
+            exit 1
+          fi
+          echo "Approved by $who."
+
+  gate:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel gate
+    needs: [decide, change-intel-merge, change-intel-deps, gitleaks, bandit, osv, human-review]  # and every job in the catalogue
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Catalogue from the base branch (trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.base_ref }}
+          sparse-checkout: .change-intel
+          persist-credentials: false
+          path: base
+      - name: Results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: change-intel-*
+          path: ${{ runner.temp }}/results
+      - name: Gate
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          docker pull -q "$CHANGE_INTEL_IMAGE"
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e NEEDS -e GITHUB_STEP_SUMMARY \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --entrypoint sh "$CHANGE_INTEL_IMAGE" -c 'exec python /opt/change-intel/ci/client_gate.py "$@" --needs-json "$NEEDS"' gate \
+            --catalogue "$GITHUB_WORKSPACE/base/.change-intel/catalogue.toml" \
+            --assessment "$RUNNER_TEMP/results/change-intel-decision/assessment.json" \
+            --results "$RUNNER_TEMP/results" \
+            --diff "$RUNNER_TEMP/results/change-intel-decision/changes.diff" \
+            --check "change-intel-merge=$RUNNER_TEMP/results/change-intel-merge/merge.json" \
+            --check "change-intel-deps=$RUNNER_TEMP/results/change-intel-deps/dependencies.json" \
+            --require-fingerprints
+
+  # ---------------------------------------------------------------------------------------------- PR comment
+  # One comment on the pull request, updated in place (ci/client_comment.py): risk, why, review, the jobs, the merge
+  # and dependency checks, and after the gate its table and result. Optional and never a check: it decides nothing
+  # (the gate re-derives everything), it shows only files the gate would trust, and everything from the change or the
+  # model is escaped. `change-intel-comment` runs as soon as decide and the two checks finish (the gate may wait hours for a
+  # reviewer); `change-intel-comment-final` (the same steps) updates it after the gate. Fork PRs get a read-only token, so they keep the job
+  # summaries only. Needs an engine image with ci/client_comment.py (v0.2.5 or later); with an older image
+  # the job says so and passes. Delete both jobs to have no comment.
+  change-intel-comment:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel comment
+    needs: [decide, change-intel-merge, change-intel-deps]
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write # create/update the one change-intel comment
+    steps:
+      - name: Catalogue from the base branch (trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.base_ref }}
+          sparse-checkout: .change-intel
+          persist-credentials: false
+          path: base
+      - name: Results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: change-intel-*
+          path: ${{ runner.temp }}/results
+      - name: Render the comment
+        id: render
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          docker pull -q "$CHANGE_INTEL_IMAGE"
+          if ! docker run --rm --entrypoint test "$CHANGE_INTEL_IMAGE" -f /opt/change-intel/ci/client_comment.py; then
+            echo "::notice::the engine image has no ci/client_comment.py (older release): no PR comment"
+            exit 0
+          fi
+          r="$RUNNER_TEMP/results"
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e NEEDS -e RUN_URL \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --entrypoint sh "$CHANGE_INTEL_IMAGE" -c \
+            'exec python /opt/change-intel/ci/client_comment.py "$@" --needs-json "$NEEDS" --run-url "$RUN_URL"' comment \
+            --catalogue "$GITHUB_WORKSPACE/base/.change-intel/catalogue.toml" \
+            --assessment "$r/change-intel-decision/assessment.json" --results "$r" \
+            --diff "$r/change-intel-decision/changes.diff" \
+            --check "change-intel-merge=$r/change-intel-merge/merge.json" \
+            --check "change-intel-deps=$r/change-intel-deps/dependencies.json" \
+            --require-fingerprints --out "$RUNNER_TEMP/comment.md"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Post or update the comment
+        if: ${{ steps.render.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- change-intel:client-pr-comment -->'
+          id=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | awk 'NF && !f {print; f=1}')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+            echo "updated comment $id"
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+            echo "posted a new comment"
+          fi
+
+  change-intel-comment-final:
+    env:
+      CHANGE_INTEL_IMAGE: ghcr.io/ahmedtamermahmoud/change-intel@sha256:d1f6e14a119350539d34f49fb15d7bb133a2bca274d7e9f1a0c502a9f3d96a88
+    name: change-intel comment (final)
+    needs: [decide, change-intel-merge, change-intel-deps, gitleaks, bandit, osv, human-review, gate, change-intel-comment]
+    if: ${{ always() && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Catalogue from the base branch (trusted)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.base_ref }}
+          sparse-checkout: .change-intel
+          persist-credentials: false
+          path: base
+      - name: Results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: change-intel-*
+          path: ${{ runner.temp }}/results
+      - name: Render the comment
+        id: render
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          docker pull -q "$CHANGE_INTEL_IMAGE"
+          if ! docker run --rm --entrypoint test "$CHANGE_INTEL_IMAGE" -f /opt/change-intel/ci/client_comment.py; then
+            echo "::notice::the engine image has no ci/client_comment.py (older release): no PR comment"
+            exit 0
+          fi
+          r="$RUNNER_TEMP/results"
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e NEEDS -e RUN_URL \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --entrypoint sh "$CHANGE_INTEL_IMAGE" -c \
+            'exec python /opt/change-intel/ci/client_comment.py "$@" --needs-json "$NEEDS" --run-url "$RUN_URL"' comment \
+            --catalogue "$GITHUB_WORKSPACE/base/.change-intel/catalogue.toml" \
+            --assessment "$r/change-intel-decision/assessment.json" --results "$r" \
+            --diff "$r/change-intel-decision/changes.diff" \
+            --check "change-intel-merge=$r/change-intel-merge/merge.json" \
+            --check "change-intel-deps=$r/change-intel-deps/dependencies.json" \
+            --require-fingerprints --out "$RUNNER_TEMP/comment.md"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Post or update the comment
+        if: ${{ steps.render.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- change-intel:client-pr-comment -->'
+          id=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | awk 'NF && !f {print; f=1}')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+            echo "updated comment $id"
+          else
+            gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+            echo "posted a new comment"
+          fi
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -24,6 +493,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pytest -q tests
 
   gitleaks:
+    outputs:
+      result-sha256: ${{ steps.change-intel-fingerprint.outputs.sha256 }}
+    if: ${{ !cancelled() }}
+    needs: decide
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -39,8 +512,23 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" dir --redact --no-banner --report-format sarif --report-path gitleaks.sarif .
+      - name: Fingerprint the result for the change-intel gate
+        id: change-intel-fingerprint
+        if: ${{ !cancelled() }}
+        run: if [ -f "gitleaks.sarif" ]; then echo "sha256=$(sha256sum "gitleaks.sarif" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+      - name: Hand the result to the change-intel gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-result-gitleaks
+          path: gitleaks.sarif
+          if-no-files-found: ignore
 
   bandit:
+    outputs:
+      result-sha256: ${{ steps.change-intel-fingerprint.outputs.sha256 }}
+    if: ${{ !cancelled() && (needs.decide.result != 'success' || contains(needs.decide.outputs.run, '"bandit"')) }}
+    needs: decide
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -55,8 +543,23 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install -q "bandit[sarif]==1.9.4"
           "$RUNNER_TEMP/venv/bin/bandit" -q -r . -x ./tests -f sarif -o bandit.sarif
+      - name: Fingerprint the result for the change-intel gate
+        id: change-intel-fingerprint
+        if: ${{ !cancelled() }}
+        run: if [ -f "bandit.sarif" ]; then echo "sha256=$(sha256sum "bandit.sarif" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+      - name: Hand the result to the change-intel gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-result-bandit
+          path: bandit.sarif
+          if-no-files-found: ignore
 
   osv:
+    outputs:
+      result-sha256: ${{ steps.change-intel-fingerprint.outputs.sha256 }}
+    if: ${{ !cancelled() && (needs.decide.result != 'success' || contains(needs.decide.outputs.run, '"osv"')) }}
+    needs: decide
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -72,3 +575,14 @@ jobs:
           echo "160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/osv-scanner"
           "$RUNNER_TEMP/osv-scanner" scan source --recursive --format sarif --output-file osv.sarif .
+      - name: Fingerprint the result for the change-intel gate
+        id: change-intel-fingerprint
+        if: ${{ !cancelled() }}
+        run: if [ -f "osv.sarif" ]; then echo "sha256=$(sha256sum "osv.sarif" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"; fi
+      - name: Hand the result to the change-intel gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-intel-result-osv
+          path: osv.sarif
+          if-no-files-found: ignore

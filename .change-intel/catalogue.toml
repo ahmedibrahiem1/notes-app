@@ -1,0 +1,32 @@
+# change-intel client catalogue, drafted by `change-intel init` (ci/client_init.py) from
+# .github/workflows/security.yml.
+# Review it: the baseline is a suggestion, and every profile comes from change-intel's tool knowledge base
+# (policy/tool_profiles.toml). Format: ci/client_catalogue.py.
+# Read from the base branch, so a pull request cannot change its own policy.
+#
+# Job selection is on: the baseline and the jobs chosen for each change run ("advisory": every job runs,
+# for a trust period; the decision still shows which jobs the rule would run).
+
+schema = 1
+
+[settings]
+baseline = ["gitleaks"]   # always run
+fail_on_findings = true
+selection = "enforce"        # or "advisory": every job runs
+findings = "new"                   # only findings the pull request introduced fail the gate
+review_risk = "high"
+
+# Gitleaks
+[jobs.gitleaks]
+profile = "gitleaks"
+results = "gitleaks.sarif"
+
+# Bandit
+[jobs.bandit]
+profile = "bandit"
+results = "bandit.sarif"
+
+# OSV-Scanner
+[jobs.osv]
+profile = "osv-scanner"
+results = "osv.sarif"
