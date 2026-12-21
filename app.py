@@ -49,7 +49,7 @@ def login_required(view):
     def wrapper(*args, **kwargs):
         uid = current_user()
         if uid is None:
-            if request.path.startswith("/api/"):
+            if request.path.startswith("/apis/"):
                 return jsonify(error="login required"), 401
             return redirect("/login")
         g.user_id = uid
