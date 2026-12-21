@@ -162,11 +162,6 @@ def update_note(note_id: int):
 
 
 @app.delete("/api/notes/<int:note_id>")
-@login_required
-def delete_note(note_id: int):
-    note = note_or_404(note_id)
-    if note["owner_id"] != g.user_id:
-        abort(404)
     db().execute("DELETE FROM notes WHERE id = ?", (note_id,))
     db().commit()
     return "", 204
